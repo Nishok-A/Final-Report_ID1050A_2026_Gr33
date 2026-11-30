@@ -1,0 +1,522 @@
+#define BLYNK_TEMPLATE_ID "TMPL3MXE5bnZK"
+#define BLYNK_TEMPLATE_NAME "Attempt 2"
+#define BLYNK_AUTH_TOKEN "RYDRhulZZ8-LPKnUoZblW6LT6rbhBiEk"
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <ESP32Servo.h>
+
+char ssid[] = "TEAM_33";
+char pass[] = "IITPKD_26";
+
+Servo horizontal;
+Servo vertical;
+
+int servohori = 10;
+int servovert = 10;
+
+const int servohoriLimitHigh = 170;
+const int servohoriLimitLow = 10;
+
+const int servovertLimitHigh = 170;
+const int servovertLimitLow = 10;
+
+const int foldedPosition = 10;
+const int openVerticalPosition = 30;
+
+const int horizontalPin = 26;
+const int verticalPin = 27;
+
+const int ldrlt = 35;
+const int ldrrt = 34;
+const int ldrld = 33;
+const int ldrrd = 32;
+
+const int motorPin1 = 12;
+const int motorPin2 = 13;
+
+const int darknessThreshold = 3800;
+const int tol = 400;
+
+const unsigned long servoInterval = 15;
+const unsigned long motorDelay = 3000;
+const unsigned long darknessCheckInterval = 1000;
+
+bool systemOpen = false;
+
+enum ControlMode 
+{
+  MANUAL_MODE,
+  AUTOMATIC_MODE
+};
+
+ControlMode controlMode = MANUAL_MODE;
+
+int horizontalTarget = 10;
+int verticalTarget = 10;
+
+enum FlowerState {
+  IDLE,
+  OPEN_SERVO,
+  OPEN_MOTOR_DELAY,
+  CLOSE_VERTICAL,
+  CLOSE_HORIZONTAL,
+  CLOSE_MOTOR_DELAY,
+  WAIT_FOR_LIGHT
+};
+
+FlowerState flowerState = IDLE;
+
+unsigned long previousMillis = 0;
+unsigned long manualPreviousMillis = 0;
+unsigned long autoPreviousMillis = 0;
+unsigned long darknessPreviousMillis = 0;
+
+bool closingForDarkness = false;
+
+void beginOpening();
+void beginClosing(bool forDarkness);
+void updateFlowerSequence();
+void updateManualServos();
+void updateAutomaticTracking();
+void updateAutomaticMode();
+void updateDashboard();
+int readLightAverage();
+
+BLYNK_WRITE(V4) {
+  if (param.asInt() == 1) {
+    controlMode = AUTOMATIC_MODE;
+
+    Blynk.virtualWrite(V4, 1);
+    Blynk.virtualWrite(V5, 0);
+
+    if (flowerState == WAIT_FOR_LIGHT) {
+      flowerState = IDLE;
+    }
+
+    if (flowerState == IDLE && !systemOpen) {
+      if (readLightAverage() <= darknessThreshold) {
+        beginOpening();
+      } else {
+        flowerState = WAIT_FOR_LIGHT;
+        darknessPreviousMillis = millis();
+      }
+    }
+  } else {
+    if (controlMode == AUTOMATIC_MODE) {
+      Blynk.virtualWrite(V4, 1);
+    }
+  }
+}
+
+BLYNK_WRITE(V5) {
+  if (param.asInt() == 1) {
+    controlMode = MANUAL_MODE;
+
+    Blynk.virtualWrite(V4, 0);
+    Blynk.virtualWrite(V5, 1);
+
+    if (flowerState == WAIT_FOR_LIGHT) {
+      flowerState = IDLE;
+      closingForDarkness = false;
+      beginOpening();
+    }
+  } else {
+    if (controlMode == MANUAL_MODE) {
+      Blynk.virtualWrite(V5, 1);
+    }
+  }
+}
+
+BLYNK_WRITE(V0) {
+  if (param.asInt() == 1 &&
+      controlMode == MANUAL_MODE) {
+    beginOpening();
+  }
+}
+
+BLYNK_WRITE(V1) {
+  if (param.asInt() == 1 &&
+      controlMode == MANUAL_MODE) {
+    beginClosing(false);
+  }
+}
+
+BLYNK_WRITE(V2) {
+  if (controlMode == MANUAL_MODE &&
+      systemOpen &&
+      flowerState == IDLE) {
+
+    horizontalTarget = constrain(
+      param.asInt(),
+      servohoriLimitLow,
+      servohoriLimitHigh
+    );
+  }
+}
+
+BLYNK_WRITE(V3) {
+  if (controlMode == MANUAL_MODE &&
+      systemOpen &&
+      flowerState == IDLE) {
+
+    verticalTarget = constrain(
+      param.asInt(),
+      servovertLimitLow,
+      servovertLimitHigh
+    );
+  }
+}
+
+BLYNK_CONNECTED() {
+  updateDashboard();
+}
+
+void setup() {
+
+  horizontal.attach(horizontalPin);
+  vertical.attach(verticalPin);
+
+  servohori = foldedPosition;
+  servovert = foldedPosition;
+
+  horizontalTarget = foldedPosition;
+  verticalTarget = foldedPosition;
+
+  horizontal.write(servohori);
+  vertical.write(servovert);
+
+  pinMode(motorPin1, OUTPUT);
+  pinMode(motorPin2, OUTPUT);
+
+  digitalWrite(motorPin1, HIGH);
+  digitalWrite(motorPin2, LOW);
+
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+}
+
+void loop() {
+
+  Blynk.run();
+
+  updateFlowerSequence();
+
+  if (controlMode == MANUAL_MODE) {
+    updateManualServos();
+  }
+
+  if (controlMode == AUTOMATIC_MODE) {
+    updateAutomaticMode();
+    updateAutomaticTracking();
+  }
+}
+
+void beginOpening() {
+
+  if (flowerState != IDLE || systemOpen) {
+    return;
+  }
+
+  closingForDarkness = false;
+
+  flowerState = OPEN_SERVO;
+  previousMillis = millis();
+}
+
+void beginClosing(bool forDarkness) {
+
+  if (flowerState != IDLE || !systemOpen) {
+    return;
+  }
+
+  closingForDarkness = forDarkness;
+
+  horizontalTarget = foldedPosition;
+  verticalTarget = foldedPosition;
+
+  flowerState = CLOSE_VERTICAL;
+  previousMillis = millis();
+}
+
+void updateFlowerSequence() {
+
+  unsigned long currentMillis = millis();
+
+  if (flowerState == OPEN_SERVO) {
+
+    if (currentMillis - previousMillis >= servoInterval) {
+
+      previousMillis = currentMillis;
+
+      if (servovert < openVerticalPosition) {
+        servovert++;
+        vertical.write(servovert);
+      }
+      else if (servovert > openVerticalPosition) {
+        servovert--;
+        vertical.write(servovert);
+      }
+
+      if (servovert == openVerticalPosition) {
+
+        digitalWrite(motorPin1, HIGH);
+        digitalWrite(motorPin2, HIGH);
+
+        flowerState = OPEN_MOTOR_DELAY;
+        previousMillis = currentMillis;
+      }
+    }
+  }
+
+  else if (flowerState == OPEN_MOTOR_DELAY) {
+
+    if (currentMillis - previousMillis >= motorDelay) {
+
+      digitalWrite(motorPin1, HIGH);
+      digitalWrite(motorPin2, LOW);
+
+      systemOpen = true;
+
+      horizontalTarget = servohori;
+      verticalTarget = servovert;
+
+      flowerState = IDLE;
+
+      updateDashboard();
+    }
+  }
+
+  else if (flowerState == CLOSE_VERTICAL) {
+
+    if (currentMillis - previousMillis >= servoInterval) {
+
+      previousMillis = currentMillis;
+
+      if (servovert > foldedPosition) {
+        servovert--;
+        vertical.write(servovert);
+      }
+      else if (servovert < foldedPosition) {
+        servovert++;
+        vertical.write(servovert);
+      }
+
+      if (servovert == foldedPosition) {
+
+        flowerState = CLOSE_HORIZONTAL;
+      }
+    }
+  }
+
+  else if (flowerState == CLOSE_HORIZONTAL) {
+
+    if (currentMillis - previousMillis >= servoInterval) {
+
+      previousMillis = currentMillis;
+
+      if (servohori > foldedPosition) {
+        servohori--;
+        horizontal.write(servohori);
+      }
+      else if (servohori < foldedPosition) {
+        servohori++;
+        horizontal.write(servohori);
+      }
+
+      if (servohori == foldedPosition) {
+
+        digitalWrite(motorPin1, LOW);
+        digitalWrite(motorPin2, LOW);
+
+        flowerState = CLOSE_MOTOR_DELAY;
+        previousMillis = currentMillis;
+      }
+    }
+  }
+
+  else if (flowerState == CLOSE_MOTOR_DELAY) {
+
+    if (currentMillis - previousMillis >= motorDelay) {
+
+      digitalWrite(motorPin1, LOW);
+      digitalWrite(motorPin2, HIGH);
+
+      systemOpen = false;
+
+      horizontalTarget = foldedPosition;
+      verticalTarget = foldedPosition;
+
+      if (closingForDarkness &&
+          controlMode == AUTOMATIC_MODE) {
+
+        flowerState = WAIT_FOR_LIGHT;
+        darknessPreviousMillis = currentMillis;
+      } else {
+
+        flowerState = IDLE;
+      }
+
+      updateDashboard();
+    }
+  }
+}
+
+void updateManualServos() {
+
+  if (!systemOpen || flowerState != IDLE) {
+    return;
+  }
+
+  unsigned long currentMillis = millis();
+
+  if (currentMillis - manualPreviousMillis >= servoInterval) {
+
+    manualPreviousMillis = currentMillis;
+
+    if (servohori < horizontalTarget) {
+      servohori++;
+      horizontal.write(servohori);
+    }
+    else if (servohori > horizontalTarget) {
+      servohori--;
+      horizontal.write(servohori);
+    }
+
+    if (servovert < verticalTarget) {
+      servovert++;
+      vertical.write(servovert);
+    }
+    else if (servovert > verticalTarget) {
+      servovert--;
+      vertical.write(servovert);
+    }
+  }
+}
+
+int readLightAverage() {
+
+  int lt = analogRead(ldrlt);
+  int rt = analogRead(ldrrt);
+  int ld = analogRead(ldrld);
+  int rd = analogRead(ldrrd);
+
+  return (lt + rt + ld + rd) / 4;
+}
+
+void updateAutomaticMode() {
+
+  if (controlMode != AUTOMATIC_MODE) {
+    return;
+  }
+
+  unsigned long currentMillis = millis();
+
+  // WAIT UNTIL LIGHT RETURNS
+  if (flowerState == WAIT_FOR_LIGHT) {
+
+    if (currentMillis - darknessPreviousMillis >=
+        darknessCheckInterval) {
+
+      darknessPreviousMillis = currentMillis;
+
+      if (readLightAverage() <= darknessThreshold) {
+        flowerState = IDLE;
+        beginOpening();
+      }
+    }
+
+    return;
+  }
+
+  if (flowerState == IDLE && systemOpen) {
+
+    if (readLightAverage() > darknessThreshold) {
+      beginClosing(true);
+    }
+  }
+}
+
+void updateAutomaticTracking() {
+
+  if (controlMode != AUTOMATIC_MODE ||
+      !systemOpen ||
+      flowerState != IDLE) {
+    return;
+  }
+
+  unsigned long currentMillis = millis();
+
+  if (currentMillis - autoPreviousMillis < servoInterval) {
+    return;
+  }
+
+  autoPreviousMillis = currentMillis;
+
+  int lt = analogRead(ldrlt);
+  int rt = analogRead(ldrrt);
+  int ld = analogRead(ldrld);
+  int rd = analogRead(ldrrd);
+
+  int avt = (lt + rt) / 2;
+  int avd = (ld + rd) / 2;
+  int avl = (lt + ld) / 2;
+  int avr = (rt + rd) / 2;
+
+  int dvert = avt - avd;
+  int dhoriz = avl - avr;
+
+  if (abs(dvert) > tol) {
+
+    if (avt > avd) {
+
+      if (servovert < servovertLimitHigh) {
+        servovert++;
+      }
+
+    } else {
+
+      if (servovert > servovertLimitLow) {
+        servovert--;
+      }
+    }
+
+    vertical.write(servovert);
+  }
+
+  if (abs(dhoriz) > tol) {
+
+    if (avl > avr) {
+
+      if (servohori > servohoriLimitLow) {
+        servohori--;
+      }
+
+    } else {
+
+      if (servohori < servohoriLimitHigh) {
+        servohori++;
+      }
+    }
+
+    horizontal.write(servohori);
+  }
+}
+
+void updateDashboard() {
+
+  if (Blynk.connected()) {
+
+    Blynk.virtualWrite(V2, servohori);
+    Blynk.virtualWrite(V3, servovert);
+
+    Blynk.virtualWrite(
+      V4,
+      controlMode == AUTOMATIC_MODE ? 1 : 0
+    );
+
+    Blynk.virtualWrite(
+      V5,
+      controlMode == MANUAL_MODE ? 1 : 0
+    );
+  }
+}
